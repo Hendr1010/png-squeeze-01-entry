@@ -1,0 +1,11 @@
+NOTICE
+
+This entry's PNG codec (chunk reading/writing, CRC-32, Adler-32, filtering,
+unfiltering, decoding) and its form/filter screen (palette by count and by
+luminance, grey/RGB/RGBA forms, tRNS key, filters 0-4, minimum-sum,
+fewest-distinct-pairs and brute-force filter choice, zlib screening) follow
+make.fun's own MIT-licensed kit code for png-squeeze-01-run-20261127
+(program/generator/subject/png.mjs and program/generator/subject/scale.mjs).
+
+The optimal-parse DEFLATE compressor in main.ts is original work written for
+this entry.
