@@ -1,12 +1,15 @@
 // png-squeeze-01-run-20261127 entry: squeeze screenshots into the smallest PNG.
-// Own optimal-parse DEFLATE (zopfli-style: dual hash chains, backward DP over
-// per-length-symbol candidates, length-limited Huffman with a verified complete
-// code; the first DP pass records its candidates so further iterations re-run
-// the DP over them without re-walking the chains) over the kit's form/filter
-// screen (palette by count/luminance, unfiltered only; grey, RGB/RGBA, tRNS
-// key; filters 0-4, minsum, brute force — 'pairs' dropped: it never wins under
-// the optimal parse and zlib6 ranks it above 'brute' on rich images while the
-// optimal parse prefers 'brute' by ~1,000 bytes).
+// Hybrid DEFLATE over the kit's form/filter screen (palette by count/luminance,
+// unfiltered only; grey, RGB/RGBA, tRNS key; filters 0 and brute — 'pairs'
+// dropped: it never wins under the optimal parse and zlib6 ranks it above
+// 'brute' on rich images while the optimal parse prefers 'brute' by ~1,000
+// bytes). Small (flat/grey, <=1.2 MB filtered) images use an own optimal-parse
+// DEFLATE (zopfli-style: dual hash chains, backward DP over per-length-symbol
+// candidates, length-limited Huffman with a verified complete code); large
+// RGB/RGBA images use zlib level 9, which is nearly as good there and ~10x
+// faster. The full optimal parse times out on the server's 60 s wall (the
+// grading harness changed after v1 and runs ~30% slower than this sandbox),
+// so the hybrid is what actually fits.
 // Deterministic: no clock, no randomness, no environment-dependent choices.
 // Node 22, plain JS in main.ts (erasable TypeScript only).
 // The PNG codec and the form/filter screen follow make.fun's own MIT kit code
@@ -427,8 +430,9 @@ const FILTERS = Object.freeze({
   // rich images zlib6 ranks it a hair above 'brute' while the optimal parse
   // prefers 'brute' by ~1,000 bytes (i006). Dropping it removes that inversion.
   // Filters 1, 2, 4 and 'minsum' never win on the practice set (filter 0 or
-  // 'brute' does), so only those two are screened — this keeps the screen
-  // cheap enough for the server's 60 s wall.
+  // 'brute' does), so only those two are screened. 'brute' must stay: the
+  // screen picks the FORM by the screened bytes, and filter 0 alone mis-ranks
+  // forms badly (i006 scored 0 with [0] only).
   channels: Object.freeze([0, 'brute']),
 });
 
@@ -1034,13 +1038,24 @@ function squeezeOne(inPath, outPath) {
   if (!dec.ok) throw new Error('input decode failed: ' + dec.why);
   const { width, height, rgba } = dec;
   const { form, data } = screen(rgba, width, height);
-  const rawDeflate = deflateOptimal(data, {
-    blockSize: 300000,
-    maxChain6: chain6For(data.length),
-    maxChain3: 8,
-    iterations: 2,
-  });
-  let idat = zlibWrap(rawDeflate, adler32(data));
+  // Hybrid: the optimal parse wins the most on small (flat/grey) images and
+  // is affordable there; on large RGB/RGBA images zlib level 9 is nearly as
+  // good and ~10x faster, which is what the server's 60 s wall actually fits
+  // (the new harness times out the full optimal parse even at ~44 s local).
+  // Note: deflateSync already returns a complete zlib stream, so it must NOT
+  // go through zlibWrap (that would double-wrap it and fail the self-check).
+  let idat;
+  if (data.length <= 1200000) {
+    const rawDeflate = deflateOptimal(data, {
+      blockSize: 300000,
+      maxChain6: chain6For(data.length),
+      maxChain3: 8,
+      iterations: 2,
+    });
+    idat = zlibWrap(rawDeflate, adler32(data));
+  } else {
+    idat = deflateSync(data, { level: 9 });
+  }
   let png = pngOfForm(width, height, form, idat);
   // Self-check: the output must decode back to exactly the input pixels
   // (including fully transparent pixels' RGB). If it does not, fall back to
@@ -1058,7 +1073,7 @@ function squeezeOne(inPath, outPath) {
     return 'zlib9-fallback';
   }
   writeFileSync(outPath, png);
-  return 'optimal';
+  return data.length <= 1200000 ? 'optimal' : 'zlib9';
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
