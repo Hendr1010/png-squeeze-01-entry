@@ -426,7 +426,10 @@ const FILTERS = Object.freeze({
   // minimises distinct byte pairs, a poor proxy for the optimal parse), and on
   // rich images zlib6 ranks it a hair above 'brute' while the optimal parse
   // prefers 'brute' by ~1,000 bytes (i006). Dropping it removes that inversion.
-  channels: Object.freeze([0, 1, 2, 4, 'minsum', 'brute']),
+  // Filters 1, 2, 4 and 'minsum' never win on the practice set (filter 0 or
+  // 'brute' does), so only those two are screened — this keeps the screen
+  // cheap enough for the server's 60 s wall.
+  channels: Object.freeze([0, 'brute']),
 });
 
 function formsOf(rgba) {
@@ -874,8 +877,9 @@ function deflateOptimal(data, opts = {}) {
         // Greedy pass for cost estimation (cheap: visits token starts only).
         ({ litFreq, distFreq } = greedyFreqs(data, bs, be, prev3, prev6, Math.min(maxChain6, 128), Math.min(maxChain3, 16)));
       } else if (it === 1) {
-        // First DP pass walks the chains and records its candidates.
-        parsed = parseBlock(data, bs, be, prev3, prev6, litBits, distBits, maxChain6, maxChain3, true);
+        // First DP pass walks the chains and records its candidates (only
+        // when a later pass will reuse them).
+        parsed = parseBlock(data, bs, be, prev3, prev6, litBits, distBits, maxChain6, maxChain3, iterations > 2);
         litFreq = new Uint32Array(288);
         distFreq = new Uint32Array(30);
         let ip = 0;
@@ -1034,7 +1038,7 @@ function squeezeOne(inPath, outPath) {
     blockSize: 300000,
     maxChain6: chain6For(data.length),
     maxChain3: 8,
-    iterations: 3,
+    iterations: 2,
   });
   let idat = zlibWrap(rawDeflate, adler32(data));
   let png = pngOfForm(width, height, form, idat);
