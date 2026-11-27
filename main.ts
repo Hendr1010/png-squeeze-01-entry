@@ -1019,7 +1019,7 @@ function zlibWrap(rawDeflate, adler) {
 // shallower chain costs a few points and buys a large time margin under the
 // 60 s wall. Deterministic (size-based, never clock-based).
 function chain6For(filteredLen) {
-  return filteredLen <= 1200000 ? 1024 : 192;
+  return filteredLen <= 1200000 ? 896 : 192;
 }
 
 function sameRgba(a, b) {
