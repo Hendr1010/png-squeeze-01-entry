@@ -1,8 +1,12 @@
 // png-squeeze-01-run-20261127 entry: squeeze screenshots into the smallest PNG.
 // Own optimal-parse DEFLATE (zopfli-style: dual hash chains, backward DP over
 // per-length-symbol candidates, length-limited Huffman with a verified complete
-// code) over the kit's form/filter screen (palette by count/luminance, grey,
-// RGB/RGBA, tRNS key; filters 0-4, minsum, pairs, brute force).
+// code; the first DP pass records its candidates so further iterations re-run
+// the DP over them without re-walking the chains) over the kit's form/filter
+// screen (palette by count/luminance, unfiltered only; grey, RGB/RGBA, tRNS
+// key; filters 0-4, minsum, brute force — 'pairs' dropped: it never wins under
+// the optimal parse and zlib6 ranks it above 'brute' on rich images while the
+// optimal parse prefers 'brute' by ~1,000 bytes).
 // Deterministic: no clock, no randomness, no environment-dependent choices.
 // Node 22, plain JS in main.ts (erasable TypeScript only).
 // The PNG codec and the form/filter screen follow make.fun's own MIT kit code
@@ -413,8 +417,16 @@ function filtered(samples, width, height, bpp, choice, raw = new Uint8Array(heig
 
 const FILTERS = Object.freeze({
   palette: Object.freeze([0]),
-  paletteByLuminance: Object.freeze([0, 'minsum', 'brute']),
-  channels: Object.freeze([0, 1, 2, 4, 'minsum', 'pairs', 'brute']),
+  // A palette form is tried unfiltered only: under the optimal parse the raw
+  // indices' long runs beat any adaptive filter (brute/minsum never win
+  // there), and skipping them also removes the one screen inversion seen
+  // (zlib6 ranking an adaptive palette filter above filter 0).
+  paletteByLuminance: Object.freeze([0]),
+  // No 'pairs': it never wins under the optimal deflater (its per-row choice
+  // minimises distinct byte pairs, a poor proxy for the optimal parse), and on
+  // rich images zlib6 ranks it a hair above 'brute' while the optimal parse
+  // prefers 'brute' by ~1,000 bytes (i006). Dropping it removes that inversion.
+  channels: Object.freeze([0, 1, 2, 4, 'minsum', 'brute']),
 });
 
 function formsOf(rgba) {
@@ -643,7 +655,11 @@ function buildClCode(litLengths, distLengths) {
 // Backward DP optimal parse of one block. At each position it keeps, per
 // length symbol, the longest match and the smallest-distance match found by
 // the hash chains, and takes the cheapest of literal / those two candidates.
-function parseBlock(data, start, end, prev3, prev6, litLenBits, distBits, maxChain6, maxChain3) {
+// When record is set, the candidates it evaluates are kept in a cache
+// (pool of (length, distance) pairs with a per-position offset/count), so a
+// later pass can re-run the DP over the same candidates without re-walking
+// the chains: the walk depends only on the data, never on the costs.
+function parseBlock(data, start, end, prev3, prev6, litLenBits, distBits, maxChain6, maxChain3, record = false) {
   const n = end - start;
   const costs = new Float64Array(n + 1);
   const choiceLen = new Uint16Array(n);
@@ -654,6 +670,16 @@ function parseBlock(data, start, end, prev3, prev6, litLenBits, distBits, maxCha
   const bestDistSym = new Int32Array(29);
   const bestDistLen = new Int32Array(29);
   const touched = [];
+  // Scratch for one position's candidates while recording: (length, distance,
+  // DP cost). Only candidates within PRUNE_BITS of the position's best are
+  // kept, since the cost model only shifts a few bits between iterations.
+  const candL = new Int32Array(64);
+  const candD = new Int32Array(64);
+  const candC = new Float64Array(64);
+  const PRUNE_BITS = 16;
+  const pool = record ? [] : null;
+  const off = record ? new Int32Array(n) : null;
+  const cnt = record ? new Uint16Array(n) : null;
   const walkChain = (pos, prevArr, maxChain, lim, longest0) => {
     let cand = prevArr[pos];
     let chain = 0;
@@ -697,20 +723,29 @@ function parseBlock(data, start, end, prev3, prev6, litLenBits, distBits, maxCha
       // refinements; skip it once a decent (>=8) match is already in hand.
       if (longest < 8 && longest < lim) longest = walkChain(pos, prev3, maxChain3, lim, longest);
       if (longest >= 3) {
+        let ncand = 0;
         for (let t = 0; t < touched.length; t++) {
           const s = touched[t];
           let l = maxLenSym[s]; let d = maxLenDist[s];
           let ds = DIST_SYM_OF_DIST[d];
           let c = litLenBits[257 + s] + LEN_EXTRA[s] + distBits[ds] + DIST_EXTRA[ds] + costs[ip + l];
           if (c < bestCost) { bestCost = c; bestLen = l; bestDist = d; }
+          candL[ncand] = l; candD[ncand] = d; candC[ncand] = c; ncand++;
           const l2 = bestDistLen[s];
-          if (l2 !== l) {
-            const d2 = bestDistSym[s];
+          const d2 = bestDistSym[s];
+          if (l2 !== l || d2 !== d) {
             const ds2 = DIST_SYM_OF_DIST[d2];
             const c2 = litLenBits[257 + s] + LEN_EXTRA[s] + distBits[ds2] + DIST_EXTRA[ds2] + costs[ip + l2];
             if (c2 < bestCost) { bestCost = c2; bestLen = l2; bestDist = d2; }
+            candL[ncand] = l2; candD[ncand] = d2; candC[ncand] = c2; ncand++;
           }
           maxLenSym[s] = 0; bestDistSym[s] = 0;
+        }
+        if (record) {
+          off[ip] = pool.length; cnt[ip] = 0;
+          for (let j = 0; j < ncand; j++) {
+            if (candC[j] <= bestCost + PRUNE_BITS) { pool.push(candL[j], candD[j]); cnt[ip]++; }
+          }
         }
       }
     }
@@ -718,7 +753,40 @@ function parseBlock(data, start, end, prev3, prev6, litLenBits, distBits, maxCha
     choiceLen[ip] = bestLen;
     choiceDist[ip] = bestDist;
   }
-  return { costs, choiceLen, choiceDist, totalCost: costs[0] };
+  return { costs, choiceLen, choiceDist, totalCost: costs[0], cache: record ? { pool, off, cnt } : null };
+}
+
+// Re-run the backward DP over the candidates an earlier parseBlock recorded
+// (same block, same chains): no chain walking, so a further iteration costs
+// only the DP evaluation itself. The recorded (length, distance) pairs are
+// exactly the ones the first pass evaluated, in the same order, so ties
+// break the same way.
+function parseBlockCached(data, start, end, cache, litLenBits, distBits) {
+  const n = end - start;
+  const costs = new Float64Array(n + 1);
+  const choiceLen = new Uint16Array(n);
+  const choiceDist = new Int32Array(n);
+  costs[n] = 0;
+  const { pool, off, cnt } = cache;
+  for (let ip = n - 1; ip >= 0; ip--) {
+    const pos = start + ip;
+    let bestCost = litLenBits[data[pos]] + costs[ip + 1];
+    let bestLen = 0, bestDist = 0;
+    const k = cnt[ip];
+    const base = off[ip];
+    for (let j = 0; j < k; j++) {
+      const l = pool[base + 2 * j];
+      const d = pool[base + 2 * j + 1];
+      const s = LEN_SYM_OF_LEN[l];
+      const ds = DIST_SYM_OF_DIST[d];
+      const c = litLenBits[257 + s] + LEN_EXTRA[s] + distBits[ds] + DIST_EXTRA[ds] + costs[ip + l];
+      if (c < bestCost) { bestCost = c; bestLen = l; bestDist = d; }
+    }
+    costs[ip] = bestCost;
+    choiceLen[ip] = bestLen;
+    choiceDist[ip] = bestDist;
+  }
+  return { costs, choiceLen, choiceDist, totalCost: costs[0], cache };
 }
 
 // Longest match at pos through one chain (greedy use): returns [length, dist].
@@ -805,8 +873,21 @@ function deflateOptimal(data, opts = {}) {
       if (it === 0) {
         // Greedy pass for cost estimation (cheap: visits token starts only).
         ({ litFreq, distFreq } = greedyFreqs(data, bs, be, prev3, prev6, Math.min(maxChain6, 128), Math.min(maxChain3, 16)));
+      } else if (it === 1) {
+        // First DP pass walks the chains and records its candidates.
+        parsed = parseBlock(data, bs, be, prev3, prev6, litBits, distBits, maxChain6, maxChain3, true);
+        litFreq = new Uint32Array(288);
+        distFreq = new Uint32Array(30);
+        let ip = 0;
+        while (ip < blen) {
+          const L = parsed.choiceLen[ip];
+          if (L === 0) { litFreq[data[bs + ip]]++; ip++; }
+          else { litFreq[257 + LEN_SYM_OF_LEN[L]]++; distFreq[DIST_SYM_OF_DIST[parsed.choiceDist[ip]]]++; ip += L; }
+        }
       } else {
-        parsed = parseBlock(data, bs, be, prev3, prev6, litBits, distBits, maxChain6, maxChain3);
+        // Later DP passes re-run over the recorded candidates (no re-walk),
+        // so each further iteration costs only the DP evaluation.
+        parsed = parseBlockCached(data, bs, be, parsed.cache, litBits, distBits);
         litFreq = new Uint32Array(288);
         distFreq = new Uint32Array(30);
         let ip = 0;
@@ -934,7 +1015,7 @@ function zlibWrap(rawDeflate, adler) {
 // shallower chain costs a few points and buys a large time margin under the
 // 60 s wall. Deterministic (size-based, never clock-based).
 function chain6For(filteredLen) {
-  return filteredLen <= 1200000 ? 1024 : 384;
+  return filteredLen <= 1200000 ? 1024 : 320;
 }
 
 function sameRgba(a, b) {
@@ -952,8 +1033,8 @@ function squeezeOne(inPath, outPath) {
   const rawDeflate = deflateOptimal(data, {
     blockSize: 300000,
     maxChain6: chain6For(data.length),
-    maxChain3: 16,
-    iterations: 2,
+    maxChain3: 8,
+    iterations: 3,
   });
   let idat = zlibWrap(rawDeflate, adler32(data));
   let png = pngOfForm(width, height, form, idat);
